@@ -9,13 +9,8 @@
   <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16.png" />
   <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32.png" />
 
-  <script async src="https://www.googletagmanager.com/gtag/js?id=G-40VSWPQKVL"></script>
-  <script>
-    window.dataLayer = window.dataLayer || [];
-    function gtag(){dataLayer.push(arguments);}
-    gtag('js', new Date());
-    gtag('config', 'G-40VSWPQKVL', { anonymize_ip: true });
-  </script>
+
+
 
   <style>
     :root{
@@ -336,6 +331,11 @@
         width:100%;
       }
     }
+    .rangeHelp { font-size: .85rem; color: var(--muted, #555); }
+    .range { display: block; margin: .35rem 0 0; width: 8ch; max-width: 100%; padding: .3rem; }
+    .fileError { display: block; color: #a32323; font-size: .8rem; overflow-wrap: anywhere; }
+    .range[aria-invalid="true"] { outline: 2px solid #a32323; }
+    button:focus-visible, .range:focus-visible { outline: 3px solid #1259a6; outline-offset: 2px; }
   </style>
 </head>
 
@@ -353,7 +353,8 @@
       <div class="drop" id="drop">
         <div class="icon">📁</div>
         <p class="title">Add or drop PDF and image files</p>
-        <p class="hint">Supported: PDF, JPG, JPEG, PNG, WEBP, HEIC/HEIF (beta). Default output: A4 portrait.</p>
+        <p class="hint" id="fileHelp">Supported: PDF, JPG, JPEG, PNG, WEBP, HEIC/HEIF (beta). Images use portrait or landscape A4 automatically.</p>
+        <button class="linkbtn" type="button" id="pick" aria-describedby="fileHelp">Choose files</button>
         <input id="file" type="file" accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp,.heic,.heif" multiple />
       </div>
 
@@ -365,7 +366,7 @@
 
         <button class="btn" id="merge" disabled>Merge and download</button>
 
-        <div class="progressWrap" id="progressWrap">
+        <div class="progressWrap" id="progressWrap" role="progressbar" aria-label="Files processed" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
           <div class="progressBar" id="progressBar"></div>
         </div>
         <div class="progressMeta" id="progressMeta">
@@ -377,8 +378,9 @@
           <button class="linkbtn" id="clear" disabled>Clear</button>
         </div>
 
-        <div class="status" id="status">Ready.</div>
+        <div class="status" id="status" role="status" aria-atomic="true">Ready.</div>
 
+        <p class="rangeHelp" id="rangeHelp">PDF pages: leave blank for all, or enter 1-based pages like 1, 3-5. Pages appear in the order entered.</p>
         <table class="table" id="table">
           <thead>
             <tr>
@@ -396,7 +398,7 @@
 
     <footer>
       <div class="footer-strong">© 2026 Uncle Nick’s Network</div>
-      Privacy: No logs, no tracking (server-side). Analytics: aggregated metrics only.
+      Your files are processed in your browser and are not uploaded. This page does not use analytics. It loads software libraries from jsDelivr, which receives standard web request information.
     </footer>
   </div>
 
@@ -426,6 +428,13 @@
 
     const A4 = { width: 595.28, height: 841.89 };
 
+    const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+    const MAX_HEIC_BYTES = 12 * 1024 * 1024;
+    const MAX_DECODE_PIXELS = 32_000_000;
+    const MAX_OUTPUT_EDGE = 2400;
+    const MAX_OUTPUT_PIXELS = 4_000_000;
+    let sortable;
+
     const state = {
       files: [],
       busy: false
@@ -452,6 +461,7 @@
     function setProgress(done, total){
       const pct = total ? Math.round((done/total)*100) : 0;
       $("progressBar").style.width = `${pct}%`;
+      $("progressWrap").setAttribute("aria-valuenow", pct);
       $("progressLeft").textContent = `${done} / ${total}`;
       $("progressRight").textContent = `${pct}%`;
     }
@@ -459,8 +469,12 @@
     function updateSummary(){
       const n = state.files.length;
       $("summaryPill").textContent = n === 1 ? "1 item" : `${n} items`;
-      $("merge").disabled = n < 1 || state.busy;
-      $("merge").classList.toggle("enabled", n >= 1 && !state.busy);
+      const ready = n > 0 && !state.busy && state.files.every(item => !item.error && !item.rangeError);
+      $("merge").disabled = !ready;
+      $("merge").classList.toggle("enabled", ready);
+      $("pick").disabled = state.busy;
+      $("file").disabled = state.busy;
+      if (sortable) sortable.option("disabled", state.busy);
       $("clear").disabled = n === 0 || state.busy;
       $("table").style.display = n ? "table" : "none";
     }
@@ -499,10 +513,37 @@
       }
     }
 
-    async function countPages(file){
+    async function openPdf(file){
+      if (!window.PDFLib) throw new Error("PDF tools did not load. Reload this page and try again.");
       const ab = await file.arrayBuffer();
-      const pdf = await PDFLib.PDFDocument.load(ab, { ignoreEncryption: true });
-      return pdf.getPageCount();
+      try {
+        const pdf = await PDFLib.PDFDocument.load(ab, { throwOnInvalidObject: true });
+        if (!pdf.getPageCount()) throw new Error("Empty PDF");
+        return pdf;
+      } catch (error) {
+        if (error instanceof PDFLib.EncryptedPDFError || /is encrypted\./i.test(error?.message || ""))
+          throw new Error("Password-protected or encrypted PDF. Unlock it before adding.");
+        throw new Error("This PDF is empty, damaged, or unsupported. Save a fresh PDF and try again.");
+      }
+    }
+
+    function parsePageRange(value, count){
+      if (!value.trim()) return null;
+      const indices = [];
+      const seen = new Set();
+      for (const part of value.split(",")) {
+        const match = part.trim().match(/^([1-9]\d*)(?:\s*-\s*([1-9]\d*))?$/);
+        if (!match) throw new Error("Enter pages like 1, 3-5, or leave blank for all.");
+        const first = Number(match[1]), last = Number(match[2] || match[1]);
+        if (last < first) throw new Error("Use ascending ranges, for example 3-5.");
+        if (last > count) throw new Error(`Page numbers must be between 1 and ${count}.`);
+        for (let page = first; page <= last; page++) {
+          if (seen.has(page)) throw new Error(`Page ${page} is listed more than once.`);
+          seen.add(page);
+          indices.push(page - 1);
+        }
+      }
+      return indices;
     }
 
     async function loadImageElementFromBlob(blob){
@@ -523,6 +564,8 @@
 
     async function toBrowserImageBlob(file){
       if (isHeic(file)) {
+        if (file.size > MAX_HEIC_BYTES) throw new Error("HEIC exceeds the 12 MB limit. Resize it or convert to JPG first.");
+        if (typeof window.heic2any !== "function") throw new Error("HEIC support did not load. Try a JPG copy.");
         const converted = await heic2any({
           blob: file,
           toType: "image/jpeg",
@@ -533,18 +576,30 @@
       return file;
     }
 
-    async function normalizeImageToCanvasBlob(file, rotation = 0){
+    async function normalizeImageToCanvasBlob(file, rotation = 0, maxEdge = MAX_OUTPUT_EDGE){
+      if (file.size > MAX_IMAGE_BYTES) throw new Error("Image exceeds the 20 MB limit. Resize it first.");
       const inputBlob = await toBrowserImageBlob(file);
       const img = await loadImageElementFromBlob(inputBlob);
 
       const normalizedRotation = ((rotation % 360) + 360) % 360;
       const swap = normalizedRotation === 90 || normalizedRotation === 270;
 
+      if (!img.width || !img.height || img.width * img.height > MAX_DECODE_PIXELS)
+        throw new Error("Image exceeds the 32 megapixel limit. Resize it first.");
+      const scale = Math.min(1, maxEdge / Math.max(img.width, img.height),
+        Math.sqrt(MAX_OUTPUT_PIXELS / (img.width * img.height)));
+      const width = Math.max(1, Math.round(img.width * scale));
+      const height = Math.max(1, Math.round(img.height * scale));
       const canvas = document.createElement("canvas");
-      canvas.width = swap ? img.height : img.width;
-      canvas.height = swap ? img.width : img.height;
+      canvas.width = swap ? height : width;
+      canvas.height = swap ? width : height;
+      const output = { width: canvas.width, height: canvas.height,
+        sourceWidth: img.width, sourceHeight: img.height };
 
       const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Not enough memory to process this image. Resize it first.");
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.save();
 
       if (normalizedRotation === 90) {
@@ -558,35 +613,37 @@
         ctx.rotate(-Math.PI / 2);
       }
 
-      ctx.drawImage(img, 0, 0);
+      ctx.drawImage(img, 0, 0, width, height);
       ctx.restore();
 
-      const outBlob = await new Promise((resolve, reject) => {
-        canvas.toBlob((blob) => {
-          if (!blob) reject(new Error("Canvas export failed"));
-          else resolve(blob);
-        }, "image/jpeg", 0.92);
-      });
-
-      return {
-        blob: outBlob,
-        width: canvas.width,
-        height: canvas.height
-      };
+      // Release the decoded image and canvas as soon as their pixels are no longer needed.
+      img.removeAttribute("src");
+      try {
+        output.blob = await new Promise((resolve, reject) => {
+          canvas.toBlob((blob) => {
+            if (!blob) reject(new Error("Image conversion failed. Resize it and try again."));
+            else resolve(blob);
+          }, "image/jpeg", 0.92);
+        });
+        return output;
+      } finally {
+        canvas.width = canvas.height = 0;
+      }
     }
 
     async function createThumbAndMeta(file){
-      const inputBlob = await toBrowserImageBlob(file);
-      const img = await loadImageElementFromBlob(inputBlob);
-
-      const thumbUrl = URL.createObjectURL(inputBlob);
-
+      const thumb = await normalizeImageToCanvasBlob(file, 0, 128);
       return {
-        width: img.width,
-        height: img.height,
-        orientation: orientationLabel(img.width, img.height),
-        thumbUrl
+        width: thumb.sourceWidth,
+        height: thumb.sourceHeight,
+        orientation: orientationLabel(thumb.sourceWidth, thumb.sourceHeight),
+        thumbUrl: URL.createObjectURL(thumb.blob)
       };
+    }
+
+    function a4Orientation(item){
+      const swapped = (item.rotation || 0) % 180 !== 0;
+      return (swapped ? item.height > item.width : item.width > item.height) ? "landscape" : "portrait";
     }
 
     function render(){
@@ -604,6 +661,7 @@
         const drag = document.createElement("span");
         drag.className = "drag";
         drag.title = "Drag to reorder";
+        drag.setAttribute("aria-hidden", "true");
         drag.textContent = "≡";
 
         const thumb = document.createElement("div");
@@ -641,6 +699,12 @@
 
         fileNameWrap.appendChild(nameTxt);
         fileNameWrap.appendChild(sub);
+        if (it.error) {
+          const issue = document.createElement("div");
+          issue.className = "fileError";
+          issue.textContent = it.error;
+          fileNameWrap.appendChild(issue);
+        }
 
         nameWrap.appendChild(drag);
         nameWrap.appendChild(thumb);
@@ -672,19 +736,72 @@
           pagePill.textContent = it.pages ? `Original • ${it.pages} page(s)` : "Original PDF";
         } else {
           const rot = ((it.rotation % 360) + 360) % 360;
-          pagePill.textContent = `A4 portrait • ${it.orientation || "image"} • ${rot}°`;
+          pagePill.textContent = `A4 ${a4Orientation(it)} • ${rot}°`;
         }
 
         tdInfo.appendChild(pagePill);
+        if (it.kind === "pdf" && it.pages && !it.error) {
+          const input = document.createElement("input");
+          input.type = "text";
+          input.id = `range-${it.id}`;
+          input.className = "range";
+          input.placeholder = "All pages";
+          input.value = it.range || "";
+          input.setAttribute("aria-label", `Pages for ${it.name}`);
+          input.setAttribute("aria-describedby", "rangeHelp " + input.id + "-error");
+          input.disabled = state.busy;
+          const issue = document.createElement("div");
+          issue.className = "fileError";
+          issue.id = input.id + "-error";
+          issue.setAttribute("aria-live", "polite");
+          const showError = () => {
+            input.setAttribute("aria-invalid", String(Boolean(it.rangeError)));
+            issue.textContent = it.rangeError || "";
+          };
+          showError();
+          input.addEventListener("input", () => {
+            it.range = input.value;
+            try {
+              parsePageRange(it.range, it.pages);
+              it.rangeError = null;
+            } catch (error) {
+              it.rangeError = error.message;
+            }
+            showError();
+            updateSummary();
+          });
+          fileNameWrap.append(input, issue);
+        }
 
         const tdAct = document.createElement("td");
         tdAct.className = "right";
+        for (const [delta, label, arrow] of [[-1, "up", "↑"], [1, "down", "↓"]]) {
+          const move = document.createElement("button");
+          move.className = "rotatebtn";
+          move.id = `move-${it.id}-${label}`;
+          move.textContent = arrow;
+          move.title = `Move ${label}`;
+          move.setAttribute("aria-label", `Move ${it.name} ${label}`);
+          move.disabled = state.busy || idx + delta < 0 || idx + delta >= state.files.length;
+          move.addEventListener("click", () => {
+            if (state.busy) return;
+            const target = idx + delta;
+            [state.files[idx], state.files[target]] = [state.files[target], state.files[idx]];
+            render();
+            const nextButton = $(move.id);
+            const other = $(`move-${it.id}-${delta < 0 ? "down" : "up"}`);
+            (nextButton.disabled ? other : nextButton).focus();
+            setStatus(`${it.name} moved to position ${target + 1} of ${state.files.length}.`);
+          });
+          tdAct.appendChild(move);
+        }
 
         if (it.kind !== "pdf") {
           const rotLeft = document.createElement("button");
           rotLeft.className = "rotatebtn";
           rotLeft.textContent = "↺";
           rotLeft.title = "Rotate left";
+          rotLeft.setAttribute("aria-label", `Rotate ${it.name} left`);
           rotLeft.disabled = state.busy;
           rotLeft.addEventListener("click", () => rotateAt(idx, -90));
 
@@ -692,6 +809,7 @@
           rotRight.className = "rotatebtn";
           rotRight.textContent = "↻";
           rotRight.title = "Rotate right";
+          rotRight.setAttribute("aria-label", `Rotate ${it.name} right`);
           rotRight.disabled = state.busy;
           rotRight.addEventListener("click", () => rotateAt(idx, 90));
 
@@ -702,6 +820,7 @@
         const del = document.createElement("button");
         del.className = "dangerbtn";
         del.textContent = "Delete";
+        del.setAttribute("aria-label", `Delete ${it.name}`);
         del.disabled = state.busy;
         del.addEventListener("click", () => removeAt(idx));
         tdAct.appendChild(del);
@@ -781,15 +900,22 @@
         rotation: 0
       }));
 
+      state.busy = true;
       state.files.push(...newItems);
       render();
-      setStatus(`${state.files.length} item(s) selected.`);
+      setStatus(`Checking ${newItems.length} file(s)…`);
 
       for (const it of newItems){
         try{
           if (it.kind === "pdf") {
-            const pages = await countPages(it.file);
-            it.pages = pages;
+            const pdf = await openPdf(it.file);
+            const verifier = await PDFLib.PDFDocument.create();
+            try {
+              await verifier.copyPages(pdf, pdf.getPageIndices());
+            } catch {
+              throw new Error("This PDF contains pages that cannot be copied. Save a fresh PDF and try again.");
+            }
+            it.pages = pdf.getPageCount();
           } else {
             const meta = await createThumbAndMeta(it.file);
             it.width = meta.width;
@@ -799,11 +925,15 @@
             it.thumbUrl = meta.thumbUrl;
           }
         } catch(e){
-          if (it.kind === "pdf") it.pages = 0;
-          else it.info = "Preview unavailable";
+          it.error = e?.message || "Could not read this file. Try a fresh copy.";
         }
         render();
       }
+      state.busy = false;
+      render();
+      const issues = state.files.filter(item => item.error).length;
+      const unsupported = Array.from(fileList || []).length - files.length;
+      setStatus(`${state.files.length} item(s) selected.${issues ? ` Remove or replace ${issues} file(s) marked below.` : ""}${unsupported ? ` ${unsupported} unsupported file(s) not added.` : ""}`);
     }
 
     async function addImageAsA4Page(pdfDoc, item){
@@ -811,11 +941,14 @@
       const imgBytes = await normalized.blob.arrayBuffer();
       const embedded = await pdfDoc.embedJpg(imgBytes);
 
-      const page = pdfDoc.addPage([A4.width, A4.height]);
+      const landscape = a4Orientation(item) === "landscape";
+      const width = landscape ? A4.height : A4.width;
+      const height = landscape ? A4.width : A4.height;
+      const page = pdfDoc.addPage([width, height]);
 
       const margin = 28;
-      const maxW = A4.width - margin * 2;
-      const maxH = A4.height - margin * 2;
+      const maxW = width - margin * 2;
+      const maxH = height - margin * 2;
 
       const imgW = normalized.width;
       const imgH = normalized.height;
@@ -824,41 +957,45 @@
       const drawW = imgW * scale;
       const drawH = imgH * scale;
 
-      const x = (A4.width - drawW) / 2;
-      const y = (A4.height - drawH) / 2;
+      const x = (width - drawW) / 2;
+      const y = (height - drawH) / 2;
 
       page.drawImage(embedded, { x, y, width: drawW, height: drawH });
     }
 
     async function mergeAndDownload(){
       if (state.busy) return;
-      if (state.files.length < 1) return;
+      if (state.files.length < 1 || state.files.some(item => item.error || item.rangeError)) return;
+      const snapshot = Object.freeze(state.files.map(item => Object.freeze({
+        ...item, pageIndices: item.kind === "pdf" ? parsePageRange(item.range || "", item.pages) : null
+      })));
 
       state.busy = true;
-      updateSummary();
+      render();
       setStatus("Building PDF…");
       showProgress(true);
-      setProgress(0, state.files.length);
+      setProgress(0, snapshot.length);
+      let activeItem;
 
       try{
         const merged = await PDFLib.PDFDocument.create();
 
-        for (let i = 0; i < state.files.length; i++){
-          const item = state.files[i];
+        for (let i = 0; i < snapshot.length; i++){
+          const item = activeItem = snapshot[i];
 
           if (item.kind === "pdf") {
-            const ab = await item.file.arrayBuffer();
-            const pdf = await PDFLib.PDFDocument.load(ab, { ignoreEncryption: true });
-            const copied = await merged.copyPages(pdf, pdf.getPageIndices());
+            const pdf = await openPdf(item.file);
+            const copied = await merged.copyPages(pdf, item.pageIndices || pdf.getPageIndices());
             copied.forEach(p => merged.addPage(p));
           } else {
             await addImageAsA4Page(merged, item);
           }
 
-          setProgress(i + 1, state.files.length);
-          setStatus(`Processing ${i + 1}/${state.files.length}…`);
+          setProgress(i + 1, snapshot.length);
+          setStatus(`Processed ${i + 1}/${snapshot.length}: ${item.name}`);
         }
 
+        activeItem = null;
         const outBytes = await merged.save();
         const blob = new Blob([outBytes], { type: "application/pdf" });
         const url = URL.createObjectURL(blob);
@@ -870,27 +1007,32 @@
         a.click();
         a.remove();
 
-        URL.revokeObjectURL(url);
+        setTimeout(() => URL.revokeObjectURL(url), 30_000);
         setStatus("Done. Download started.");
 
         if (window.showKofiCard) window.showKofiCard();
       } catch (e){
         console.error(e);
-        setStatus("Build failed. Try fewer files or remove unsupported HEIC images.");
+        setStatus(activeItem ? `Could not export “${activeItem.name}”: ${e.message || "Unable to copy this file."} No partial PDF was downloaded.` : "Could not save the combined PDF. Try fewer files.");
+        showProgress(false);
       } finally {
         state.busy = false;
-        updateSummary();
+        render();
+        $("merge").focus();
       }
     }
 
     const drop = $("drop");
     const fileInput = $("file");
 
-    drop.addEventListener("click", () => fileInput.click());
+    $("pick").addEventListener("click", () => fileInput.click());
+    drop.addEventListener("click", (event) => {
+      if (!state.busy && !event.target.closest("button, input")) fileInput.click();
+    });
 
     drop.addEventListener("dragover", (e) => {
       e.preventDefault();
-      drop.classList.add("isOver");
+      if (!state.busy) drop.classList.add("isOver");
     });
 
     drop.addEventListener("dragleave", () => drop.classList.remove("isOver"));
@@ -898,21 +1040,22 @@
     drop.addEventListener("drop", (e) => {
       e.preventDefault();
       drop.classList.remove("isOver");
-      addFiles(e.dataTransfer.files);
+      addFiles(Array.from(e.dataTransfer.files));
     });
 
     fileInput.addEventListener("change", (e) => {
-      addFiles(e.target.files);
+      addFiles(Array.from(e.target.files));
       fileInput.value = "";
     });
 
     $("merge").addEventListener("click", mergeAndDownload);
     $("clear").addEventListener("click", resetAll);
 
-    new Sortable($("tbody"), {
+    if (window.Sortable) sortable = new Sortable($("tbody"), {
       animation: 150,
       handle: ".drag",
       onEnd: () => {
+        if (state.busy) { render(); return; }
         const ids = Array.from($("tbody").children).map(tr => tr.dataset.id);
         state.files.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
         render();
